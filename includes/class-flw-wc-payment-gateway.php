@@ -891,15 +891,6 @@ class FLW_WC_Payment_Gateway extends WC_Payment_Gateway {
 				);
 				$this->logger->info( 'Webhook for cancelled order ' . $order->get_id() . ' reports a successful charge. Verifying before recovery.' );
 			}
-			if ( ! in_array( $current_order_status, $statuses_in_question, true ) ) {
-				wp_send_json(
-					array(
-						'status'  => 'error',
-						'message' => 'Order already processed',
-					),
-					WP_Http::CREATED
-				);
-			}
 
 			// A valid webhook, verif-hash header included, can be captured and
 			// replayed. Recording the Flutterwave transaction id makes a replay a
@@ -919,10 +910,14 @@ class FLW_WC_Payment_Gateway extends WC_Payment_Gateway {
 				);
 			}
 
-			if ( '' !== $event_id ) {
-				$seen[] = $event_id;
-				$order->update_meta_data( '_flw_processed_webhook_ids', array_slice( $seen, -20 ) );
-				$order->save();
+			if ( ! in_array( $current_order_status, $statuses_in_question, true ) ) {
+				wp_send_json(
+					array(
+						'status'  => 'error',
+						'message' => 'Order already processed',
+					),
+					WP_Http::CREATED
+				);
 			}
 
 			Flutterwave_Signoz_Logger::instance()->track_request_sent(
@@ -931,13 +926,44 @@ class FLW_WC_Payment_Gateway extends WC_Payment_Gateway {
 				'/transactions/verify_by_reference?tx_ref='
 			);
 
-			$sdk->set_event_handler( new FlwEventHandler( $order ) )->webhook_verify( $event_type, $event_data );
+			// Keep failed lookups retryable. A second delivery may have finished
+			// while the verification request was in flight, so check again before
+			// recording the id and running the order callbacks.
+			$claim_webhook = static function () use ( $order, $event_id ): bool {
+				if ( '' === $event_id ) {
+					return true;
+				}
+
+				$order->read_meta_data( true );
+				$processed = $order->get_meta( '_flw_processed_webhook_ids', true );
+				$processed = is_array( $processed ) ? $processed : array();
+				if ( in_array( $event_id, $processed, true ) ) {
+					return false;
+				}
+
+				$processed[] = $event_id;
+				$order->update_meta_data( '_flw_processed_webhook_ids', array_slice( $processed, -20 ) );
+				$order->save_meta_data();
+				return true;
+			};
+
+			$handled = $sdk->set_event_handler( new FlwEventHandler( $order ) )->webhook_verify( $event_type, $event_data, $claim_webhook );
+			if ( ! $handled ) {
+				wp_send_json(
+					array(
+						'status'  => 'error',
+						'message' => 'Transaction verification unavailable. Please retry.',
+					),
+					WP_Http::SERVICE_UNAVAILABLE
+				);
+			}
+
 			wp_send_json(
 				array(
 					'status'  => 'success',
 					'message' => 'Order Processed Successfully',
 				),
-				WP_Http::CREATED
+				WP_Http::OK
 			);
 		}
 
