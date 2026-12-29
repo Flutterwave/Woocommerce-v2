@@ -201,11 +201,12 @@ final class FLW_WC_Payment_Gateway_Sdk {
 	/**
 	 * Transaction Reference.
 	 *
-	 * @param string $tx_ref This is the unique reference for the transaction.
+	 * @param string        $tx_ref        The merchant transaction reference.
+	 * @param callable|null $claim_webhook Optional check just before dispatch. False means another delivery handled it.
 	 *
-	 * @return void The requery transaction.
+	 * @return bool Whether the result was handled. False means verification must be retried.
 	 */
-	public function requery_transaction( string $tx_ref ) {
+	public function requery_transaction( string $tx_ref, ?callable $claim_webhook = null ): bool {
 		++$this->requery_count;
 		$this->logger->notice( 'Requerying Transaction....' . $tx_ref );
 
@@ -216,24 +217,28 @@ final class FLW_WC_Payment_Gateway_Sdk {
 		$response = $this->verify_by_reference( $tx_ref );
 
 		if ( is_wp_error( $response ) ) {
-			// Could not reach Flutterwave. Leave the order where it is and let the
-			// webhook settle it rather than guessing at an outcome.
+			// No payment decision yet. Leave the order and its webhook history unchanged.
 			$this->logger->notice( 'Transaction Requeried Failed. Awaiting Webhook Verification...' );
-			return;
+			return false;
 		}
 
 		if ( ! isset( $this->event_handler ) ) {
-			return;
+			return false;
+		}
+
+		if ( null !== $claim_webhook && ! $claim_webhook() ) {
+			return true;
 		}
 
 		if ( 'success' === ( $response->status ?? '' ) && isset( $response->data ) ) {
 			$this->logger->notice( 'Transaction Requeried Successfully' );
 			$this->event_handler->on_successful( $response->data );
-			return;
+			return true;
 		}
 
 		$this->logger->notice( 'Transaction Requeried Failed' );
 		$this->event_handler->on_failure( $response );
+		return true;
 	}
 
 	/**
@@ -255,9 +260,16 @@ final class FLW_WC_Payment_Gateway_Sdk {
 			return $response;
 		}
 
+		// A proxy or rate limiter can return a valid JSON error without a payment decision.
+		$code = (int) wp_remote_retrieve_response_code( $response );
+		if ( \WP_Http::REQUEST_TIMEOUT === $code || \WP_Http::TOO_MANY_REQUESTS === $code || $code >= 500 ) {
+			return new \WP_Error( 'flutterwave_verification_unavailable', 'Flutterwave verification is temporarily unavailable.' );
+		}
+
 		$body = json_decode( wp_remote_retrieve_body( $response ) );
 
-		if ( ! is_object( $body ) || ! isset( $body->status ) ) {
+		if ( ! is_object( $body ) || ! isset( $body->status ) ||
+			( 'success' === $body->status && ! isset( $body->data->status ) ) ) {
 			return new \WP_Error(
 				'flutterwave_unreadable_response',
 				'Flutterwave returned a response that could not be read for ' . $tx_ref . '.'
@@ -270,10 +282,13 @@ final class FLW_WC_Payment_Gateway_Sdk {
 	/**
 	 * Webhook Verification.
 	 *
-	 * @param string $event_type The event type.
-	 * @param object $event_data The event data.
+	 * @param string        $event_type    The event type.
+	 * @param object        $event_data    The event data.
+	 * @param callable|null $claim_webhook Called after verification, before changing the order.
+	 *
+	 * @return bool False when the webhook needs to be retried.
 	 */
-	public function webhook_verify( string $event_type, object $event_data ) {
+	public function webhook_verify( string $event_type, object $event_data, ?callable $claim_webhook = null ): bool {
 		$this->logger->notice( 'Webhook Verification Started' );
 		$this->logger->notice( 'Event Type: ' . $event_type );
 
@@ -283,11 +298,7 @@ final class FLW_WC_Payment_Gateway_Sdk {
 			$this->event_handler->on_webhook( $event_type, $event_data );
 		}
 
-		if ( method_exists( $this, 'requery_transaction' ) ) {
-			$this->requery_transaction( $event_data->tx_ref );
-		} else {
-			$this->logger->notice( 'Webhook Verification Failed' );
-		}
+		return $this->requery_transaction( $event_data->tx_ref, $claim_webhook );
 	}
 
 	/**
